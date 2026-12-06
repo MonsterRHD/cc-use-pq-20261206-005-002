@@ -1,0 +1,13 @@
+{
+  "name": "coldchain-evidence-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.23.4", "npm": "10.9.9" },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test tests/*.test.js",
+    "build": "node scripts/check-sources.js",
+    "acceptance": "node scripts/demo.js"
+  }
+}
