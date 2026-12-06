@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { Problem } from '../wire/fields.js';
-import { SCHEMA, SCHEMA_VERSION } from './schema.js';
+import { SCHEMA, SCHEMA_V1_TO_V2, SCHEMA_VERSION } from './schema.js';
 
 function busy(error) {
   return error?.code === 'ERR_SQLITE_ERROR' && (error.errcode & 255) === 5;
@@ -34,7 +34,10 @@ export class Ledger {
       this.#db.exec('PRAGMA user_version = ' + SCHEMA_VERSION);
       return;
     }
-    if (version !== SCHEMA_VERSION) {
+    if (version === 1) {
+      this.#db.exec(SCHEMA_V1_TO_V2);
+      this.#db.exec('PRAGMA user_version = ' + SCHEMA_VERSION);
+    } else if (version !== SCHEMA_VERSION) {
       throw new Error('gateway ledger version is unsupported: ' + version);
     }
     const stored = this.#db.prepare('SELECT fingerprint FROM gateway_registry WHERE slot = 1').get();
@@ -213,5 +216,201 @@ export class Ledger {
     return this.#statement(`
       SELECT id, event, actor, at, facts FROM audit WHERE shipment = ? AND id > ? ORDER BY id LIMIT ?
     `).all(shipment, cursor, limit);
+  }
+
+  // ---- Cross-station confirmation authority ---------------------------------
+
+  saveGrant(grant) {
+    this.#statement(`
+      INSERT INTO confirmation_grants(
+        id, shipment, leg, request_id, site, seq_from, seq_through, include_seal,
+        effective_at, created_at, origin, transfer_id, note)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(grant.id, grant.shipment, grant.leg, grant.requestId, grant.site,
+      grant.seqFrom, grant.seqThrough, grant.includeSeal ? 1 : 0,
+      grant.effectiveAt, grant.createdAt, grant.origin, grant.transferId ?? null, grant.note ?? '');
+    return this.grant(grant.id);
+  }
+
+  grant(id) {
+    return this.#statement('SELECT * FROM confirmation_grants WHERE id = ?').get(id);
+  }
+
+  grantByRequest(shipment, leg, requestId) {
+    return this.#statement(
+      'SELECT * FROM confirmation_grants WHERE shipment = ? AND leg = ? AND request_id = ?'
+    ).get(shipment, leg, requestId);
+  }
+
+  grantsForLeg(shipment, leg) {
+    return this.#statement(`
+      SELECT * FROM confirmation_grants WHERE shipment = ? AND leg = ?
+      ORDER BY effective_at ASC, rowid ASC
+    `).all(shipment, leg);
+  }
+
+  saveTransfer(transfer) {
+    this.#statement(`
+      INSERT INTO confirmation_transfers(
+        id, shipment, leg, request_id, from_site, to_site, seq_from, seq_through,
+        include_seal, effective_at, requested_by, note, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(transfer.id, transfer.shipment, transfer.leg, transfer.requestId,
+      transfer.fromSite ?? null, transfer.toSite, transfer.seqFrom, transfer.seqThrough,
+      transfer.includeSeal ? 1 : 0, transfer.effectiveAt, transfer.requestedBy,
+      transfer.note ?? '', transfer.createdAt);
+    return this.transfer(transfer.id);
+  }
+
+  transfer(id) {
+    return this.#statement('SELECT * FROM confirmation_transfers WHERE id = ?').get(id);
+  }
+
+  transferByRequest(shipment, leg, requestId) {
+    return this.#statement(
+      'SELECT * FROM confirmation_transfers WHERE shipment = ? AND leg = ? AND request_id = ?'
+    ).get(shipment, leg, requestId);
+  }
+
+  transfersForLeg(shipment, leg) {
+    return this.#statement(`
+      SELECT * FROM confirmation_transfers WHERE shipment = ? AND leg = ?
+      ORDER BY effective_at ASC, rowid ASC
+    `).all(shipment, leg);
+  }
+
+  // ---- Durable per-station reception -----------------------------------------
+
+  saveStationMessage(row) {
+    this.#statement(`
+      INSERT INTO station_messages (shipment, leg, site, digest, slot, received_at, wire, receipt_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(row.shipment, row.leg, row.site, row.digest, row.slot, row.receivedAt,
+      JSON.stringify({ statement: row.envelope.statement, signature: row.envelope.signature }),
+      row.receiptId ?? null);
+  }
+
+  stationMessage(shipment, leg, site, digest) {
+    return this.#statement(`
+      SELECT shipment, leg, site, digest, slot, received_at, wire, receipt_id
+      FROM station_messages WHERE shipment = ? AND leg = ? AND site = ? AND digest = ?
+    `).get(shipment, leg, site, digest);
+  }
+
+  stationMessagesForSite(shipment, leg, site) {
+    return this.#statement(`
+      SELECT shipment, leg, site, digest, slot, received_at, wire, receipt_id
+      FROM station_messages WHERE shipment = ? AND leg = ? AND site = ?
+      ORDER BY received_at ASC, digest ASC
+    `).all(shipment, leg, site);
+  }
+
+  stationMessagesForLeg(shipment, leg) {
+    return this.#statement(`
+      SELECT shipment, leg, site, digest, slot, received_at, wire, receipt_id
+      FROM station_messages WHERE shipment = ? AND leg = ?
+      ORDER BY received_at ASC, digest ASC
+    `).all(shipment, leg);
+  }
+
+  stationSourcesForDigest(shipment, leg, digest) {
+    return this.#statement(`
+      SELECT site, received_at, receipt_id FROM station_messages
+      WHERE shipment = ? AND leg = ? AND digest = ? ORDER BY received_at ASC, site ASC
+    `).all(shipment, leg, digest);
+  }
+
+  attachStationReceipt(shipment, leg, site, digest, receiptId) {
+    this.#statement(`
+      UPDATE station_messages SET receipt_id = ?
+      WHERE shipment = ? AND leg = ? AND site = ? AND digest = ?
+    `).run(receiptId, shipment, leg, site, digest);
+  }
+
+  // ---- Cache-release receipts ------------------------------------------------
+
+  saveReceipt(receipt) {
+    this.#statement(`
+      INSERT INTO station_receipts (
+        receipt_id, shipment, leg, digest, site, slot, grant_id, scope_from, scope_through,
+        seal_included, issued_at, receipt_digest)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(receipt.receiptId, receipt.shipment, receipt.leg, receipt.digest, receipt.site,
+      receipt.slot, receipt.grantId ?? null, receipt.scopeFrom, receipt.scopeThrough,
+      receipt.includeSeal ? 1 : 0, receipt.issuedAt, receipt.receiptDigest);
+    return this.receiptById(receipt.receiptId);
+  }
+
+  receiptById(receiptId) {
+    return this.#statement('SELECT * FROM station_receipts WHERE receipt_id = ?').get(receiptId);
+  }
+
+  receiptForSiteDigest(site, digest) {
+    return this.#statement(
+      'SELECT * FROM station_receipts WHERE site = ? AND digest = ?'
+    ).get(site, digest);
+  }
+
+  receiptsForLeg(shipment, leg) {
+    return this.#statement(`
+      SELECT * FROM station_receipts WHERE shipment = ? AND leg = ?
+      ORDER BY issued_at ASC, rowid ASC
+    `).all(shipment, leg);
+  }
+
+  receiptsForSitePage(site, afterRowid, limit, legId = null) {
+    if (legId) {
+      return this.#statement(`
+        SELECT rowid AS cursor, * FROM station_receipts
+        WHERE site = ? AND rowid > ? AND leg = ? ORDER BY rowid ASC LIMIT ?
+      `).all(site, afterRowid, legId, limit);
+    }
+    return this.#statement(`
+      SELECT rowid AS cursor, * FROM station_receipts
+      WHERE site = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?
+    `).all(site, afterRowid, limit);
+  }
+
+  receiptsForSiteDigests(site, digests) {
+    if (!digests.length) return [];
+    const placeholders = digests.map(() => '?').join(', ');
+    return this.#statement(`
+      SELECT * FROM station_receipts WHERE site = ? AND digest IN (${placeholders})
+    `).all(site, ...digests);
+  }
+
+  // ---- Station-local disconnected witnesses ----------------------------------
+
+  saveLocalWitness(witness) {
+    this.#statement(`
+      INSERT INTO station_witnesses (
+        id, shipment, leg, request_id, operator, site, seal_digest, decision, note,
+        recorded_at, snapshot, view_hash, adopted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(witness.id, witness.shipment, witness.leg, witness.requestId, witness.operator,
+      witness.site, witness.sealDigest, witness.decision, witness.note, witness.recordedAt,
+      JSON.stringify(witness.snapshot), witness.viewHash, witness.adoptedAt ?? null);
+    return this.localWitness(witness.id);
+  }
+
+  localWitness(id) {
+    return this.#statement('SELECT * FROM station_witnesses WHERE id = ?').get(id);
+  }
+
+  localWitnessByRequest(shipment, leg, requestId) {
+    return this.#statement(
+      'SELECT * FROM station_witnesses WHERE shipment = ? AND leg = ? AND request_id = ?'
+    ).get(shipment, leg, requestId);
+  }
+
+  localWitnessesForLeg(shipment, leg) {
+    return this.#statement(`
+      SELECT * FROM station_witnesses WHERE shipment = ? AND leg = ?
+      ORDER BY recorded_at ASC, rowid ASC
+    `).all(shipment, leg);
+  }
+
+  markLocalWitnessAdopted(id, at) {
+    this.#statement('UPDATE station_witnesses SET adopted_at = ? WHERE id = ?').run(at, id);
   }
 }

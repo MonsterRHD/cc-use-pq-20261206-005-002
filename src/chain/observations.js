@@ -1,7 +1,7 @@
 import { MAX_SAMPLES, manifestDigest } from '../wire/envelope.js';
 import { SEAL_SLOT, sealCount } from './intake.js';
 
-function missingRanges(expected, samples) {
+export function missingRanges(expected, samples) {
   const ranges = [];
   let next = 0;
   for (const sample of samples) {

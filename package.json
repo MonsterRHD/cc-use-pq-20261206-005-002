@@ -8,6 +8,7 @@
     "start": "node src/main.js",
     "test": "node --test tests/*.test.js",
     "build": "node scripts/check-sources.js",
-    "acceptance": "node scripts/demo.js"
+    "acceptance": "node scripts/demo.js",
+    "cross-acceptance": "node scripts/cross-demo.js"
   }
 }

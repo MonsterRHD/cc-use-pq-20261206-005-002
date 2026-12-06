@@ -7,6 +7,7 @@ const id = '([A-Za-z0-9][A-Za-z0-9_-]{0,63})';
 const shipmentPath = '/v1/shipments/' + id;
 const legPath = shipmentPath + '/legs/' + id;
 const permitPath = shipmentPath + '/permits/' + id;
+const stationPath = '/v1/stations/' + id;
 
 function target(url) {
   if (!url || url.length > 2048 || !/^\/[A-Za-z0-9/_-]+(?:\?[^#]*)?$/.test(url)) {
@@ -40,6 +41,25 @@ function pageNumber(query, key, lower, upper, fallback) {
     malformed(key + ' must be one integer between ' + lower + ' and ' + upper);
   }
   return result;
+}
+
+function receiptPaging(query) {
+  for (const key of query.keys()) {
+    if (key !== 'after' && key !== 'limit' && key !== 'leg') {
+      malformed('unknown receipt query parameter: ' + key);
+    }
+  }
+  const after = pageNumber(query, 'after', 0, Number.MAX_SAFE_INTEGER, 0);
+  const limit = pageNumber(query, 'limit', 1, 100, 25);
+  let leg = null;
+  const legValues = query.getAll('leg');
+  if (legValues.length) {
+    if (legValues.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(legValues[0])) {
+      malformed('leg must be a valid identifier');
+    }
+    leg = legValues[0];
+  }
+  return { after, limit, leg };
 }
 
 function bodyTooLarge() {
@@ -149,29 +169,120 @@ const routeDefinitions = [
       return [200, gateway.audit(auth, shipment, page.after, page.limit)];
     },
   },
+  {
+    method: 'POST', pattern: stationPath + '/messages', acceptsBody: true,
+    handle(gateway, { auth, params: [site], body }) {
+      const result = gateway.stationIngest(auth, site, body);
+      return [result.disposition === 'duplicate' ? 200 : 201, result];
+    },
+  },
+  {
+    method: 'POST', pattern: stationPath + '/ack', acceptsBody: true,
+    handle(gateway, { params: [site], body }) {
+      return [200, gateway.stationAck(site, body)];
+    },
+  },
+  {
+    method: 'GET', pattern: stationPath + '/receipts', query: 'receipts',
+    handle(gateway, { auth, params: [site], query }) {
+      const page = receiptPaging(query);
+      return [200, gateway.stationReceipts(auth, site, page.after, page.limit, page.leg)];
+    },
+  },
+  {
+    method: 'POST', pattern: legPath + '/grants', acceptsBody: true,
+    handle(gateway, { auth, params: [shipment, leg], body }) {
+      const result = gateway.grantAuthority(auth, shipment, leg, body);
+      return [result.replayed ? 200 : 201, result];
+    },
+  },
+  {
+    method: 'POST', pattern: legPath + '/transfers', acceptsBody: true,
+    handle(gateway, { auth, params: [shipment, leg], body }) {
+      const result = gateway.transferAuthority(auth, shipment, leg, body);
+      return [result.replayed ? 200 : 201, result];
+    },
+  },
+  {
+    method: 'GET', pattern: legPath + '/transfers',
+    handle(gateway, { auth, params: [shipment, leg] }) {
+      return [200, gateway.authority(auth, shipment, leg)];
+    },
+  },
+  {
+    method: 'POST', pattern: legPath + '/merge',
+    handle(gateway, { auth, params: [shipment, leg] }) {
+      return [200, gateway.mergeLeg(auth, shipment, leg)];
+    },
+  },
+  {
+    method: 'GET', pattern: legPath + '/reception',
+    handle(gateway, { auth, params: [shipment, leg] }) {
+      return [200, gateway.legReception(auth, shipment, leg)];
+    },
+  },
+  {
+    method: 'GET', pattern: shipmentPath + '/reception',
+    handle(gateway, { auth, params: [shipment] }) {
+      return [200, gateway.shipmentReception(auth, shipment)];
+    },
+  },
+  {
+    method: 'POST', pattern: legPath + '/local-review', acceptsBody: true,
+    handle(gateway, { auth, params: [shipment, leg], body }) {
+      const result = gateway.localReview(auth, shipment, leg, body);
+      return [result.replayed ? 200 : 201, result];
+    },
+  },
+  {
+    method: 'GET', pattern: legPath + '/local-reviews',
+    handle(gateway, { auth, params: [shipment, leg] }) {
+      return [200, gateway.localReviews(auth, shipment, leg)];
+    },
+  },
+  {
+    method: 'GET', pattern: legPath + '/local-reviews/' + id,
+    handle(gateway, { auth, params: [shipment, leg, witness] }) {
+      return [200, gateway.localReviewStatus(auth, shipment, leg, witness)];
+    },
+  },
+  {
+    method: 'POST', pattern: legPath + '/local-reviews/' + id + '/adopt',
+    handle(gateway, { auth, params: [shipment, leg, witness] }) {
+      const result = gateway.adoptLocalReview(auth, shipment, leg, witness);
+      return [result.replayed ? 200 : 201, result];
+    },
+  },
 ].map(({ pattern, ...route }) => ({ ...route, match: new RegExp('^' + pattern + '$') }));
 
 async function dispatch(gateway, request, response) {
   const { path, query } = target(request.url);
+  const matches = [];
   for (const route of routeDefinitions) {
     const params = route.match.exec(path)?.slice(1);
-    if (!params) continue;
-    if (request.method !== route.method) {
-      return send(response, 405, { error: 'method_not_allowed' }, { allow: route.method, connection: 'close' });
-    }
-    const auth = request.headers.authorization;
-    const page = route.lower === undefined ? undefined : pagination(query, route.lower, route.upper);
-    if (!page && query.size) {
-      malformed('this endpoint does not accept query parameters');
-    }
-    if (!route.acceptsBody && (request.headers['transfer-encoding'] || Number(request.headers['content-length']))) {
-      malformed('this endpoint does not accept a request body');
-    }
-    const body = route.acceptsBody ? await readJson(request) : undefined;
-    const [status, result] = route.handle(gateway, { auth, params, page, body });
-    return send(response, status, result);
+    if (params) matches.push({ route, params });
   }
-  send(response, 404, { error: 'route_not_found' }, { connection: 'close' });
+  const selected = matches.find(({ route }) => route.method === request.method);
+  if (!selected) {
+    if (matches.length) {
+      const allow = [...new Set(matches.map(({ route }) => route.method))].join(', ');
+      return send(response, 405, { error: 'method_not_allowed' }, { allow, connection: 'close' });
+    }
+    send(response, 404, { error: 'route_not_found' }, { connection: 'close' });
+    return;
+  }
+  const { route, params } = selected;
+  const auth = request.headers.authorization;
+  const page = route.lower === undefined ? undefined : pagination(query, route.lower, route.upper);
+  if (!page && !route.query && query.size) {
+    malformed('this endpoint does not accept query parameters');
+  }
+  if (!route.acceptsBody && (request.headers['transfer-encoding'] || Number(request.headers['content-length']))) {
+    malformed('this endpoint does not accept a request body');
+  }
+  const body = route.acceptsBody ? await readJson(request) : undefined;
+  const [status, result] = route.handle(gateway, { auth, params, page, query, body });
+  return send(response, status, result);
 }
 
 export function gatewayServer(gateway, onError = console.error) {

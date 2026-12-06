@@ -4,7 +4,7 @@ import {
   selection, sha256, timestamp,
 } from './fields.js';
 
-const capabilities = ['witness', 'issue', 'redeem', 'inspect'];
+const capabilities = ['witness', 'issue', 'redeem', 'inspect', 'confirm', 'transfer'];
 const maxLegDurationMs = 31 * 24 * 60 * 60 * 1000;
 const hour = 60 * 60 * 1000;
 
@@ -154,7 +154,7 @@ export function readRegistry(config) {
     operators: byId(operatorList),
     shipments: byId(shipmentList).map(({ id, policy, legs }) => ({ id, policy, legs })),
   }));
-  return { futureSkewMs, maxPermitTtlMs, devices, operators, shipments, fingerprint };
+  return { futureSkewMs, maxPermitTtlMs, sites, devices, operators, shipments, fingerprint };
 }
 
 export function authenticateOperator(registry, header) {
